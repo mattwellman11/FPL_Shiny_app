@@ -1,0 +1,1273 @@
+---
+title: "FPL"
+author: "Matthew Wellman Jr"
+date: "2025-12-03"
+output: html_document
+---
+
+```{r}
+library(tidyverse)
+library(dplyr)
+library(purrr)
+library(stringr)
+library(zoo)
+library(glmnet)
+library(tibble)
+library(lpSolve)
+library(shiny)
+library(ggplot2)
+library(DT)
+library(rsconnect)
+```
+
+
+```{r}
+refresh_repo <- function(owner, name, branch = "main", clean = TRUE) {
+  url <- sprintf("https://github.com/%s/%s/archive/refs/heads/%s.zip", owner, name, branch)
+  destfile <- tempfile(fileext = ".zip")
+  target_dir <- sprintf("%s-%s", name, branch)
+  download.file(url, destfile = destfile, mode = "wb")
+  if (clean && dir.exists(target_dir)) {
+    unlink(target_dir, recursive = TRUE)
+  }
+  unzip(destfile)
+  unlink(destfile)
+  target_dir
+}
+
+# example usage
+local_repo <- refresh_repo("olbauday", "FPL-Core-Insights", "main")
+message("Local copy is in: ", local_repo)
+
+list.files(local_repo, recursive = TRUE)
+```
+
+```{r}
+names(players)
+# names(stats)
+
+getwd()
+list.files()
+
+list.files("FPL-Core-Insights-main", recursive = TRUE)
+
+```
+
+
+```{r}
+# Read data
+players <- read.csv(file.path(local_repo, "data", "2025-2026", "players.csv"))
+stats   <- read.csv(file.path(local_repo, "data", "2025-2026", "playerstats.csv"))
+teams   <- read.csv(file.path(local_repo, "data", "2025-2026", "teams.csv"))
+fixtures   <- read.csv(file.path(local_repo, "data", "2025-2026", "By Gameweek", "GW3", "fixtures.csv"))
+fixtures
+```
+
+```{r}
+fixture_files <- list.files(
+  file.path(local_repo, "data", "2025-2026", "By Gameweek"),
+  pattern = "^GW[0-9]+$",
+  full.names = TRUE
+) %>%
+  file.path("fixtures.csv")
+
+read_fixture_gw <- function(path) {
+  gw <- as.integer(str_extract(path, "GW[0-9]+") |> str_remove("GW"))
+
+  f <- read.csv(path)
+  
+  f = f %>%
+    filter(tournament == "prem")
+
+  bind_rows(
+    # home teams
+    f %>%
+      transmute(
+        gw = as.integer(gw),
+        team_code = home_team,
+        is_home = 1,
+        opp_team = away_team,
+        opp_elo = away_team_elo
+      ),
+
+    # away teams
+    f %>%
+      transmute(
+        gw = as.integer(gw),
+        team_code = away_team,
+        is_home = 0,
+        opp_team = home_team,
+        opp_elo = home_team_elo
+      )
+  )
+}
+
+fixture_team_all <- map_dfr(
+  fixture_files,
+  read_fixture_gw
+)
+
+fixture_team_all
+```
+
+```{r}
+fixture_team_all_opp <- fixture_team_all %>%
+  left_join(teams, by = c("opp_team" = "code")) %>%
+  rename(opponent_short_name = short_name)
+
+opp_team_name <- teams %>%
+  select(code, short_name) %>%
+  rename(opponent_short_name = short_name)
+opp_team_name
+
+fixture_team_all <- fixture_team_all %>%
+  left_join(opp_team_name, by = c("opp_team" = "code"))
+```
+
+```{r}
+current_gw = max(final_df$gw)
+
+future_fixtures <- fixture_team_all_opp %>%   # ← your combined fixtures dataset
+  filter(gw > current_gw,
+         gw <= current_gw + 6) %>%
+  mutate(
+    opp_display = paste0(
+      if_else(is_home == 1, "H: ", "A: "),
+      opponent_short_name,
+      " (", round(opp_elo), ")"
+    )
+  ) %>%
+  group_by(team_code) %>%
+  summarise(
+    next_6 = paste(opp_display, collapse = "<br>"),
+    next_6_avg_elo = round(mean(opp_elo)),
+    .groups = "drop"
+  )
+
+future_fixtures
+```
+
+```{r}
+# Perform join and reorder columns
+players_small <- players %>% 
+  select(player_id, position, team_code)
+
+final_df <- stats %>%
+  left_join(players_small, by = c("id" = "player_id")) %>%
+  left_join(teams, by = c("team_code" = "code")) %>%
+  left_join(fixture_team_all, by = c("gw", "team_code")) %>%
+  left_join(future_fixtures, by = "team_code") %>%
+  relocate(web_name, position, now_cost, ep_this, ep_next, selected_by_percent, name, next_6, next_6_avg_elo, opponent_short_name, .before = 1) %>%
+  rename(player_id = id.x, team_id = id.y) %>%
+  filter(status != "u")
+
+
+# View the result
+final_df
+```
+
+
+```{r}
+best_per_position <- final_df %>%
+  filter(gw == max(gw, na.rm = TRUE)) %>%
+  group_by(position) %>%
+  slice_max(order_by = total_points, n = 5) %>%
+  arrange(position)
+
+best_per_position
+```
+
+```{r}
+best_xp <- final_df %>%
+  filter(gw == max(gw, na.rm = TRUE)) %>%
+  group_by(position) %>%
+  slice_max(order_by = ep_this, n = 5) %>%
+  arrange(position)
+
+best_xp
+```
+
+```{r}
+final_df
+```
+
+```{r}
+## LM Model
+
+target <- "event_points"
+
+df <- final_df %>%
+  mutate(
+    position = factor(position),
+    status   = factor(status),
+    short_name = factor(short_name)
+  )
+
+features <- c(
+  # availability / usage
+  "minutes", "starts", "transfers_in", "transfers_out", "yellow_cards", "red_cards",
+
+  # attacking & underlying
+  "expected_goals", "expected_assists", "goals_scored", "assists", "penalties_missed",
+
+  # form & influence
+  "form", "bps", "ict_index", "total_points", "value_season",
+  "influence", "creativity", "threat",
+
+  # defensive
+  "clean_sheets", "goals_conceded",
+  "defensive_contribution",
+
+  # team strength
+  "strength", "elo", "strength_attack_home", "strength_attack_away", "strength_defence_home", "strength_defence_away",
+
+  # context
+  "now_cost", "cost_change_start", "selected_by_percent", "gw", "is_home", "opp_elo", "status",
+  "position", "name"
+)
+
+train_df <- df %>% filter(gw < max(gw))
+test_df  <- df %>% filter(gw == max(gw))
+
+model_df <- train_df %>%
+  select(all_of(c(target, features))) %>%
+  select(
+    -where(~ is.factor(.) && n_distinct(.) < 2)
+  )
+
+lm_model <- lm(
+  event_points ~ .,
+  data = model_df
+)
+
+summary(lm_model)
+
+test_df$pred_lm <- predict(
+  lm_model,
+  newdata = test_df %>% select(all_of(c(features))) %>%
+  select(
+    -where(~ is.factor(.) && n_distinct(.) < 2)
+  )
+)
+
+rmse <- sqrt(mean((test_df$event_points - test_df$pred_lm)^2, na.rm = TRUE))
+mae  <- mean(abs(test_df$event_points - test_df$pred_lm), na.rm = TRUE)
+
+rmse
+mae
+```
+```{r}
+final_df <- final_df %>%
+  arrange(player_id, gw) %>%
+  group_by(player_id) %>%
+  mutate(
+    event_minutes      = minutes            - lag(minutes, default = 0),
+    event_goals        = goals_scored       - lag(goals_scored, default = 0),
+    event_assists      = assists             - lag(assists, default = 0),
+    event_clean_sheets = clean_sheets        - lag(clean_sheets, default = 0),
+    event_yellow       = yellow_cards        - lag(yellow_cards, default = 0),
+    event_red          = red_cards           - lag(red_cards, default = 0),
+    event_own_goals    = own_goals            - lag(own_goals, default = 0),
+    event_saves        = saves                - lag(saves, default = 0),
+    event_defensive_contribution       = defensive_contribution               - lag(defensive_contribution, default = 0),
+    event_pen_miss     = penalties_missed     - lag(penalties_missed, default = 0),
+    event_pen_save     = penalties_saved      - lag(penalties_saved, default = 0),
+    event_bonus        = bonus                - lag(bonus, default = 0)
+  ) %>%
+  ungroup() %>%
+  mutate(
+    across(starts_with("event_"), ~ pmax(., 0))
+  )
+
+final_df
+```
+
+```{r}
+final_df %>%
+  filter(event_minutes > 45) %>%
+  ggplot(aes(event_points, opp_elo)) +
+  geom_point() + 
+  geom_jitter()+
+  geom_smooth(method = "lm", se = FALSE)
+```
+
+```{r}
+final_df <- final_df %>%
+  arrange(player_id, gw) %>%
+  group_by(player_id) %>%
+  mutate(
+    r6_minutes   = rollapply(event_minutes,           4, mean, fill = NA, align = "right"),
+    r6_goals     = rollapply(event_goals,        4, mean, fill = NA, align = "right"),
+    r6_assists   = rollapply(event_assists,      4, mean, fill = NA, align = "right"),
+    r6_dc        = rollapply(event_defensive_contribution, 4, mean, fill = NA, align = "right"),
+    r6_yellow    = rollapply(event_yellow,       4, mean, fill = NA, align = "right"),
+    r6_bonus     = rollapply(event_bonus,        4, mean, fill = NA, align = "right"),
+    r6_xg        = rollapply(expected_goals,     4, mean, fill = NA, align = "right"),
+    r6_xa        = rollapply(expected_assists,   4, mean, fill = NA, align = "right")
+  ) %>%
+  ungroup()
+
+```
+
+```{r}
+current_gw <- max(final_df$gw)
+
+train_df_pts <- final_df %>% filter(gw < current_gw, event_minutes > 45)
+test_df_pts  <- final_df %>% filter(gw == current_gw)
+
+gw_latest <- max(final_df$gw, na.rm = TRUE)
+gw_next   <- gw_latest + 1
+
+pred_df_pts <- final_df %>%
+  filter(gw == gw_latest)
+
+pred_df_pts <- pred_df_pts %>%
+  select(-is_home, -opp_elo, -opp_team, -opponent_short_name)
+
+pred_df_pts <- pred_df_pts %>%
+  left_join(
+    fixture_team_all %>% filter(gw == gw_next),
+    by = "team_code"
+  ) %>%
+  mutate(gw = gw_next)
+
+play_model <- glm(
+  event_minutes ~ r6_minutes + starts + position,
+  family = poisson(),
+  data = train_df_pts
+)
+
+goal_model <- glm(
+  event_goals ~
+    r6_xg +
+    r6_minutes +
+    position +
+    is_home +
+    opp_elo +
+    strength_attack_home +
+    strength_attack_away,
+  family = poisson(),
+  data = train_df_pts
+)
+
+assist_model <- glm(
+  event_assists ~
+    r6_xa +
+    r6_minutes +
+    position +
+    is_home +
+    opp_elo,
+  family = poisson(),
+  data = train_df_pts
+)
+
+cs_model <- glm(
+  event_clean_sheets ~
+    position +
+    is_home +
+    opp_elo +
+    strength_defence_home +
+    strength_defence_away,
+  family = poisson(),
+  data = train_df_pts
+)
+
+yellow_model <- glm(
+  event_yellow ~ r6_minutes + position + opp_elo,
+  family = poisson(),
+  data = train_df_pts
+)
+
+red_model <- glm(
+  event_red ~ r6_minutes + position,
+  family = binomial(),
+  data = train_df_pts
+)
+
+dc_model <- glm(
+  event_defensive_contribution ~
+    r6_dc +
+    r6_minutes +
+    position +
+    opp_elo,
+  family = poisson(),
+  data = train_df_pts
+)
+
+bonus_model <- lm(
+  event_bonus ~
+    r6_xg +
+    r6_xa +
+    r6_bonus +
+    r6_minutes +
+    influence +
+    creativity +
+    threat,
+  data = train_df_pts
+)
+
+test_df_pts <- pred_df_pts %>%
+  mutate(
+    p_play     = predict(play_model,  newdata = ., type = "response") / 2,
+    exp_goals  = predict(goal_model,   newdata = ., type = "response"),
+    exp_ast    = predict(assist_model, newdata = ., type = "response"),
+    p_cs       = predict(cs_model,     newdata = ., type = "response"),
+    exp_yel    = predict(yellow_model, newdata = ., type = "response"),
+    p_red      = predict(red_model,    newdata = ., type = "response"),
+    exp_dc     = predict(dc_model,     newdata = ., type = "response"),
+    exp_bonus  = pmin(3, pmax(0, predict(bonus_model, newdata = .) / 10))
+  )
+
+test_df_pts
+```
+
+```{r}
+goal_points <- c(
+  Goalkeeper = 10,
+  Defender   = 6,
+  Midfielder = 5,
+  Forward    = 4
+)
+
+test_df_pts <- test_df_pts %>%
+  mutate(
+    pts_minutes =
+      p_play / 45,
+
+    pts_goals =
+      exp_goals * goal_points[position],
+
+    pts_assists =
+      exp_ast * 3,
+
+    pts_cs =
+      p_cs * case_when(
+        position %in% c("Goalkeeper", "Defender") ~ 4,
+        position == "Midfielder" ~ 1,
+        TRUE ~ 0
+      ),
+
+    pts_dc = case_when(
+      position == "Defender"   ~ pmin(2, (exp_dc / 10) * 2),
+      position == "Midfielder" ~ pmin(2, (exp_dc / 12) * 2),
+      position == "Forward"    ~ pmin(2, (exp_dc / 12) * 2),
+      TRUE ~ 0
+    ),
+
+    pts_cards =
+      -1 * exp_yel +
+      -3 * p_red,
+
+    pts_bonus = exp_bonus
+  )
+
+
+test_df_pts <- test_df_pts %>%
+  mutate(
+    pred_component =
+      pts_minutes +
+      pts_goals +
+      pts_assists +
+      pts_cs +
+      pts_dc +
+      pts_cards +
+      pts_bonus
+  )
+
+test_df_pts %>%
+  arrange(desc(pred_component))
+```
+
+```{r}
+# ----------------------------
+# Speed + stability
+# ----------------------------
+glmnet::glmnet.control(factory = TRUE)
+
+# ----------------------------
+# Rolling window setup
+# ----------------------------
+current_gw  <- max(final_df$gw)
+window_size <- 8
+
+# Initialize prediction column
+final_df$pred_lasso <- NA_real_
+
+# ----------------------------
+# POSITION-SPECIFIC LASSO
+# ----------------------------
+models_by_position <- final_df %>%
+  split(.$position) %>%
+  imap(function(pos_df, pos_name) {
+
+    message("Training LASSO for position: ", pos_name)
+
+    # ----------------------------
+    # Rolling window train / test
+    # ----------------------------
+    train_df <- pos_df %>%
+      filter(gw >= current_gw - window_size,
+             gw <  current_gw,
+             event_minutes > 45)
+
+    test_df <- pos_df %>%
+      filter(gw == current_gw)
+
+    if (nrow(train_df) < 50 || nrow(test_df) == 0) {
+      message("Skipping ", pos_name, " (insufficient data)")
+      return(NULL)
+    }
+
+    # ----------------------------
+    # Design matrices
+    # ----------------------------
+    
+    clean_predictors <- function(df, target, features) {
+      df %>%
+        select(all_of(c(target, features))) %>%
+        select(-where(is.factor)) %>% 
+        mutate(across(where(is.logical), as.numeric)) %>%
+        mutate(across(where(is.numeric),
+                  ~ ifelse(is.na(.), median(., na.rm = TRUE), .)))
+    }
+    
+    x_train <- as.matrix(
+      clean_predictors(train_df, target, features) %>%
+      select(-all_of(target))
+    )
+
+    y_train <- train_df$event_points
+
+    x_test <- as.matrix(
+      clean_predictors(test_df, target, features) %>%
+      select(-all_of(target))
+    )
+
+
+    # Align columns (critical for safety)
+    common_cols <- intersect(colnames(x_train), colnames(x_test))
+    x_train <- x_train[, common_cols, drop = FALSE]
+    x_test  <- x_test[,  common_cols, drop = FALSE]
+
+    # ----------------------------
+    # Fit LASSO (lightweight grid)
+    # ----------------------------
+    cv_lasso <- cv.glmnet(
+      x_train,
+      y_train,
+      alpha   = 1,
+      family = "gaussian",
+      nlambda = 50
+    )
+
+    # ----------------------------
+    # Predict GW = current_gw
+    # ----------------------------
+    preds <- as.numeric(
+      predict(cv_lasso, s = "lambda.min", newx = x_test)
+    )
+
+    final_df$pred_lasso[
+      final_df$position == pos_name &
+      final_df$gw == current_gw
+    ] <<- preds
+
+    # ----------------------------
+    # Return compact model info
+    # ----------------------------
+    list(
+      model = cv_lasso,
+      train_cols = colnames(x_train),
+      rmse  = sqrt(mean((test_df$event_points - preds)^2)),
+      nonzero_coefs = coef(cv_lasso, s = "lambda.min") %>%
+        as.matrix() %>%
+        as.data.frame() %>%
+        rownames_to_column("feature") %>%
+        rename(coefficient = s1) %>%
+        filter(coefficient != 0) %>%
+        arrange(desc(abs(coefficient)))
+    )
+  })
+
+# ----------------------------
+# RMSE by position
+# ----------------------------
+rmse_by_position <- map_dbl(
+  models_by_position,
+  ~ .x$rmse
+)
+
+print(rmse_by_position)
+
+# ----------------------------
+# Example: coefficients for Midfielders
+# ----------------------------
+models_by_position$Midfielder$nonzero_coefs
+
+```
+
+```{r}
+test_df %>%
+  relocate(web_name, position, pred_lm, now_cost, ep_this, ep_next, selected_by_percent, name, .before = 1) %>%
+  arrange(desc(pred_lm))
+```
+
+```{r}
+ggplot(test_df, aes(cost_change_start, event_points)) +
+  geom_point() + 
+  geom_jitter()+
+  geom_smooth(method = "lm", se = FALSE)
+```
+
+```{r}
+final_df
+```
+
+
+```{r}
+gw_latest <- max(final_df$gw, na.rm = TRUE)
+gw_next   <- gw_latest + 1
+
+pred_df <- final_df %>%
+  filter(gw == gw_latest)
+
+pred_df <- pred_df %>%
+  select(-is_home, -opp_elo, -opp_team, -opponent_short_name)
+
+pred_df <- pred_df %>%
+  left_join(
+    fixture_team_all %>% filter(gw == gw_next),
+    by = "team_code"
+  ) %>%
+  mutate(gw = gw_next)
+
+pred_mat <- pred_df %>%
+  select(all_of(features)) %>%
+  mutate(
+    across(where(is.numeric),
+           ~ ifelse(is.na(.), median(., na.rm = TRUE), .))
+  )
+
+pred_df$pred_lm <- predict(
+  lm_model,
+  newdata = pred_mat
+)
+
+# -----------------------------------
+# Predict NEXT GW using position models
+# -----------------------------------
+
+pred_df$pred_lasso <- NA_real_
+
+for (pos in names(models_by_position)) {
+
+  model_obj <- models_by_position[[pos]]
+  if (is.null(model_obj)) next
+
+  message("Predicting next GW for position: ", pos)
+
+  df_pos <- pred_df %>% filter(position == pos)
+  if (nrow(df_pos) == 0) next
+
+  # Same preprocessing as training
+  x_pred <- df_pos %>%
+    select(all_of(features)) %>%
+    select(-where(is.factor)) %>%
+    mutate(across(where(is.logical), as.numeric)) %>%
+    mutate(across(where(is.numeric),
+                  ~ ifelse(is.na(.), median(., na.rm = TRUE), .))) %>%
+    as.matrix()
+
+  # -----------------------------------
+  # FORCE EXACT TRAINING COLUMN SPACE
+  # -----------------------------------
+  train_cols <- model_obj$train_cols
+
+  # Add missing columns
+  missing_cols <- setdiff(train_cols, colnames(x_pred))
+  if (length(missing_cols) > 0) {
+    x_pred <- cbind(
+      x_pred,
+      matrix(
+        0,
+        nrow = nrow(x_pred),
+        ncol = length(missing_cols),
+        dimnames = list(NULL, missing_cols)
+      )
+    )
+  }
+
+  # Remove extra columns + reorder
+  x_pred <- x_pred[, train_cols, drop = FALSE]
+
+  # -----------------------------------
+  # Predict
+  # -----------------------------------
+  preds <- as.numeric(
+    predict(
+      model_obj$model,
+      s = "lambda.min",
+      newx = x_pred
+    )
+  )
+
+  pred_df$pred_lasso[
+    pred_df$position == pos
+  ] <- preds
+}
+```
+
+```{r}
+##predict more gameweeks lm model
+predict_lm_future <- function(df_future, lm_model, features) {
+  df_future %>%
+    select(all_of(features)) %>%
+    select(-where(is.factor)) %>%
+    mutate(across(where(is.numeric),
+                  ~ ifelse(is.na(.), median(., na.rm = TRUE), .))) %>%
+    predict(lm_model, newdata = .)
+}
+```
+
+```{r}
+##predict more gameweeks lasso model
+predict_lasso_future <- function(df_future, models_by_position, features) {
+
+  preds <- rep(NA_real_, nrow(df_future))
+
+  for (pos in names(models_by_position)) {
+
+    model_obj <- models_by_position[[pos]]
+    if (is.null(model_obj)) next
+
+    idx <- which(df_future$position == pos)
+    if (length(idx) == 0) next
+
+    x_pred <- df_future[idx, ] %>%
+      select(all_of(features)) %>%
+      select(-where(is.factor)) %>%
+      mutate(across(where(is.logical), as.numeric)) %>%
+      mutate(across(where(is.numeric),
+                    ~ ifelse(is.na(.), median(., na.rm = TRUE), .))) %>%
+      as.matrix()
+
+    # Force column compatibility
+    train_cols <- model_obj$train_cols
+    missing <- setdiff(train_cols, colnames(x_pred))
+
+    if (length(missing) > 0) {
+      x_pred <- cbind(
+        x_pred,
+        matrix(0, nrow(x_pred), length(missing),
+               dimnames = list(NULL, missing))
+      )
+    }
+
+    x_pred <- x_pred[, train_cols, drop = FALSE]
+
+    preds[idx] <- as.numeric(
+      predict(model_obj$model, s = "lambda.min", newx = x_pred)
+    )
+  }
+
+  preds
+}
+
+
+```
+
+```{r}
+current_gw <- max(final_df$gw)
+future_gws <- (current_gw + 1):(current_gw + 6)
+
+future_preds <- map_dfr(future_gws, function(gw_i) {
+
+  df_future <- final_df %>%
+    filter(gw == current_gw) %>%       # start from latest player state
+    select(-is_home, -opp_elo) %>%      # remove old context
+    left_join(
+      fixture_team_all %>% filter(gw == gw_i),
+      by = "team_code"
+    ) %>%
+    mutate(gw = gw_i)
+
+  df_future$pred_lm_future <- predict_lm_future(
+    df_future, lm_model, features
+  )
+
+  df_future$pred_lasso_future <- predict_lasso_future(
+    df_future, models_by_position, features
+  )
+
+  df_future %>%
+    select(player_id, gw, pred_lm_future, pred_lasso_future)
+})
+
+six_gw_totals <- future_preds %>%
+  group_by(player_id) %>%
+  summarise(
+    pred_lm_6gw     = sum(pred_lm_future, na.rm = TRUE),
+    pred_lasso_6gw  = sum(pred_lasso_future, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+pred_df <- pred_df %>%
+  left_join(six_gw_totals, by = "player_id")
+```
+
+
+```{r}
+pred_df %>%
+  arrange(desc(pred_lm)) %>%
+  select(gw, web_name, team_code, position, is_home, opp_elo, opponent_short_name, pred_lm, pred_lasso) %>%
+  head(15)
+
+```
+
+```{r}
+pred_df <- pred_df %>%
+  left_join(
+    test_df_pts %>% select(player_id, 
+                       pts_minutes,
+                       pts_goals,
+                       pts_assists,
+                       pts_cs,
+                       pts_dc,
+                       pts_cards,
+                       pts_bonus,
+                       pred_component),
+                       by = "player_id"
+  )
+```
+
+```{r}
+pred_df
+```
+
+```{r}
+# ----------------------------
+# Candidate players
+# ----------------------------
+squad_df <- pred_df %>%
+  filter(minutes >= 100) %>%   # optional sanity filter
+  select(
+    web_name,
+    name,
+    position,
+    now_cost,
+    pred_lasso_6gw
+  )
+
+n <- nrow(squad_df)
+
+# ----------------------------
+# Objective: maximise points
+# ----------------------------
+obj <- squad_df$pred_lasso_6gw
+
+# ----------------------------
+# Constraints matrix
+# ----------------------------
+
+# Cost constraint
+cost_constraint <- squad_df$now_cost
+
+# Position constraints
+gk_constraint  <- as.numeric(squad_df$position == "Goalkeeper")
+def_constraint <- as.numeric(squad_df$position == "Defender")
+mid_constraint <- as.numeric(squad_df$position == "Midfielder")
+fwd_constraint <- as.numeric(squad_df$position == "Forward")
+
+# Combine
+const_mat <- rbind(
+  cost_constraint,
+  gk_constraint,
+  def_constraint,
+  mid_constraint,
+  fwd_constraint
+)
+
+# ----------------------------
+# Constraint directions
+# ----------------------------
+const_dir <- c(
+  "<=",  # cost
+  "==",  # GK
+  "==",  # DEF
+  "==",  # MID
+  "=="   # FWD
+)
+
+# ----------------------------
+# Constraint values
+# ----------------------------
+const_rhs <- c(
+  100,  # budget
+  2,    # GK
+  5,    # DEF
+  5,    # MID
+  3     # FWD
+)
+
+# ----------------------------
+# Solve
+# ----------------------------
+solution <- lp(
+  direction = "max",
+  objective.in = obj,
+  const.mat = const_mat,
+  const.dir = const_dir,
+  const.rhs = const_rhs,
+  all.bin = TRUE
+)
+
+# ----------------------------
+# Extract optimal squad
+# ----------------------------
+squad_df$selected <- solution$solution
+
+optimal_squad <- squad_df %>%
+  filter(selected == 1) %>%
+  arrange(position, desc(pred_lasso_6gw))
+
+optimal_squad
+
+# Totals
+sum(optimal_squad$now_cost)
+sum(optimal_squad$pred_lasso_6gw)
+
+```
+
+```{r}
+ui <- fluidPage(
+  titlePanel(paste("FPL GW ", max(pred_df$gw.y), " Predictor")),
+
+  sidebarLayout(
+    sidebarPanel(
+      selectInput(
+        "model",
+        "Prediction Model",
+        choices = c(
+          "LASSO (Next GW)"      = "pred_lasso",
+          "LM (Next GW)"         = "pred_lm",
+          "LASSO (Next 6 GW)"    = "pred_lasso_6gw",
+          "LM (Next 6 GW)"       = "pred_lm_6gw",
+          "Component Model"      = "pred_component",
+          "Expected Points"      = "ep_this"
+        )
+      ),
+
+      selectInput(
+        "position",
+        "Position",
+        choices = c("All", unique(pred_df$position)),
+        selected = "All"
+      ),
+
+      sliderInput(
+        "min_minutes",
+        "Minimum Minutes Played",
+        min = 0,
+        max = max(pred_df$minutes, na.rm = TRUE),
+        value = 60,
+        step = 10
+      ),
+
+      checkboxInput(
+        "home_only",
+        "Home matches only",
+        value = FALSE
+      ),
+      
+      selectizeInput(
+        "locked_players",
+        "Lock players into squad",
+        choices = unique(pred_df$web_name),
+        multiple = TRUE
+      )
+
+      
+    ),
+
+    mainPanel(
+      tabsetPanel(
+        tabPanel(
+          "Top Players",
+          DTOutput("player_table")
+        ),
+
+        tabPanel(
+          "Visuals",
+          plotOutput("points_plot", height = "500px")
+        ),
+        
+        tabPanel(
+          "Optimal Squad",
+            sliderInput(
+              "budget",
+              "Total Budget",
+              min = 80,
+              max = 110,
+              value = 100,
+              step = 1
+            ),
+          DTOutput("optimal_squad_table"),
+          h4("Total Cost:"),
+          textOutput("squad_cost"),
+          h4("Total Predicted Points (Next 6):"),
+          textOutput("squad_points")
+        ),
+
+        tabPanel(
+          "Fixture Ticker",
+          DTOutput("fixture_table")
+        )
+      )
+    )
+  )
+)
+
+
+server <- function(input, output, session) {
+
+  filtered_df <- reactive({
+    df <- pred_df
+
+    if (input$position != "All") {
+      df <- df %>% filter(position == input$position)
+    }
+
+    df <- df %>%
+      filter(minutes >= input$min_minutes)
+
+    if (input$home_only) {
+      df <- df %>% filter(is_home == 1)
+    }
+
+    df
+  })
+
+output$player_table <- renderDT({
+
+  df <- filtered_df() %>%
+    arrange(desc(.data[[input$model]])) %>%
+    transmute(
+      Player           = web_name,
+      Cost             = now_cost,
+      Team             = short_name,   
+      Position         = position,
+      Form             = form,
+      Home             = ifelse(is_home == 1, "H", "A"),
+      Opponent         = opponent_short_name,  
+      Opponent_ELO     = round(opp_elo),
+      Predicted_Points = round(.data[[input$model]], 2),
+      Next_Six         = next_6,
+      Next_Six_ELO     = next_6_avg_elo
+    )
+
+  DT::datatable(
+    df,
+    escape = FALSE,
+    options = list(pageLength = 15),
+    rownames = FALSE
+  ) %>%
+    DT::formatStyle(
+      "Opponent_ELO",
+      backgroundColor = DT::styleInterval(
+        c(1650, 1725, 1800, 1875),
+        c(
+          "#1a9850",  # very easy
+          "#d9ef8b",  # easy
+          "#fee08b",  # medium
+          "#fc8d59",  # hard
+          "#d73027"   # very hard
+        )
+      ),
+      color = "black",
+      fontWeight = "bold"
+    ) %>%
+    DT::formatStyle(
+      "Next_Six_ELO",
+      backgroundColor = DT::styleInterval(
+        c(1775, 1800, 1825, 1850),
+        c(
+          "#1a9850",  # very easy
+          "#d9ef8b",  # easy
+          "#fee08b",  # medium
+          "#fc8d59",  # hard
+          "#d73027"   # very hard
+        )
+      ),
+      color = "black",
+      fontWeight = "bold"
+    )
+
+})
+
+  output$points_plot <- renderPlot({
+    filtered_df() %>%
+      arrange(desc(.data[[input$model]])) %>%
+      slice_head(n = 15) %>%
+      ggplot(
+        aes(
+          x = reorder(web_name, .data[[input$model]]),
+          y = .data[[input$model]]
+        )
+      ) +
+      geom_col(fill = "#1f77b4") +
+      coord_flip() +
+      labs(
+        x = NULL,
+        y = "Predicted Points",
+        title = "Top 15 Predicted Players"
+      ) +
+      theme_minimal()
+  })
+  
+  output$fixture_table <- renderDT({
+
+  df <- pred_df %>%
+    distinct(
+      team_code,
+      short_name,
+      opponent_short_name,
+      opp_elo,
+      is_home,
+      next_6,
+      next_6_avg_elo
+    ) %>%
+    transmute(
+      Team          = short_name,
+      Next_Opponent = paste0(
+        ifelse(is_home == 1, "H: ", "A: "),
+        opponent_short_name
+      ),
+      Opponent_ELO  = round(opp_elo),
+      Next_Six      = next_6,
+      Next_Six_ELO  = next_6_avg_elo
+    ) %>%
+    arrange(Next_Six_ELO)
+
+   DT::datatable(
+     df,
+      escape = FALSE,
+      options = list(
+      pageLength = 20,
+      dom = "t",        # no search / paging clutter
+      ordering = FALSE
+    ),
+    rownames = FALSE
+  ) %>%
+    DT::formatStyle(
+      "Opponent_ELO",
+      backgroundColor = DT::styleInterval(
+        c(1650, 1725, 1800, 1875),
+        c(
+          "#1a9850",
+          "#d9ef8b",
+          "#fee08b",
+          "#fc8d59",
+          "#d73027"
+        )
+      ),
+      fontWeight = "bold"
+    ) %>%
+    DT::formatStyle(
+      "Next_Six_ELO",
+      backgroundColor = DT::styleInterval(
+        c(1775, 1800, 1825, 1850),
+        c(
+          "#1a9850",
+          "#d9ef8b",
+          "#fee08b",
+          "#fc8d59",
+          "#d73027"
+        )
+      ),
+      fontWeight = "bold"
+    )
+
+  })
+  
+  optimal_squad_reactive <- reactive({
+
+  squad_df <- pred_df %>%
+    filter(minutes >= 30) %>%
+    select(
+      web_name,
+      name,
+      position,
+      now_cost,
+      pred_lasso_6gw
+    )
+
+  obj <- squad_df$pred_lasso_6gw
+
+  const_mat <- rbind(
+    squad_df$now_cost,
+    as.numeric(squad_df$position == "Goalkeeper"),
+    as.numeric(squad_df$position == "Defender"),
+    as.numeric(squad_df$position == "Midfielder"),
+    as.numeric(squad_df$position == "Forward")
+  )
+
+  const_dir <- c("<=", "==", "==", "==", "==")
+  const_rhs <- c(input$budget, 2, 5, 5, 3)
+  
+  # ---- LOCKED PLAYERS ----
+  if (length(input$locked_players) > 0) {
+    lock_vec <- as.numeric(squad_df$web_name %in% input$locked_players)
+    const_mat <- rbind(const_mat, lock_vec)
+    const_dir <- c(const_dir, "==")
+    const_rhs <- c(const_rhs, length(input$locked_players))
+  }
+
+  solution <- lp(
+    direction = "max",
+    objective.in = obj,
+    const.mat = const_mat,
+    const.dir = const_dir,
+    const.rhs = const_rhs,
+    all.bin = TRUE
+  )
+
+  squad_df$selected <- solution$solution
+
+  squad_df %>%
+    filter(selected == 1) %>%
+    arrange(
+      factor(position, levels = c("Goalkeeper","Defender","Midfielder","Forward")),
+      desc(pred_lasso_6gw)
+    )
+})
+  
+  output$optimal_squad_table <- renderDT({
+  DT::datatable(
+    optimal_squad_reactive(),
+    rownames = FALSE,
+    options = list(
+      pageLength = 15,
+      dom = "t"   # removes pagination controls completely
+    )
+  )
+})
+
+  output$squad_cost <- renderText({
+  sum(optimal_squad_reactive()$now_cost)
+})
+
+  output$squad_points <- renderText({
+  round(sum(optimal_squad_reactive()$pred_lasso_6gw), 2)
+})
+
+
+
+}
+
+
+shinyApp(ui = ui, server = server)
+
+```
+
+
+
